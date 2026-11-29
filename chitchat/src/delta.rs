@@ -434,8 +434,11 @@ pub struct DeltaSerializer {
 const BLOCK_THRESHOLD: u16 = 16_384u16;
 
 impl DeltaSerializer {
+    /// The smallest budget a delta may be given.
+    pub const MIN_MTU: usize = 100;
+
     pub fn with_mtu(mtu: usize) -> Self {
-        assert!(mtu >= 100);
+        assert!(mtu >= Self::MIN_MTU);
         let block_threshold = u16::try_from((BLOCK_THRESHOLD as usize).min(mtu)).unwrap();
         DeltaSerializer {
             mtu,
