@@ -609,15 +609,29 @@ impl ClusterState {
         contains_reset
     }
 
+    /// Returns the digest describing the given nodes.
+    pub(crate) fn digest_of<'a>(
+        &self,
+        chitchat_ids: impl IntoIterator<Item = &'a ChitchatId>,
+    ) -> Digest {
+        let node_digests = chitchat_ids
+            .into_iter()
+            .filter_map(|chitchat_id| {
+                let node_state = self.node_states.get(chitchat_id)?;
+                Some((chitchat_id.clone(), node_state.digest()))
+            })
+            .collect();
+        Digest { node_digests }
+    }
+
+    /// Returns the digest describing every node that is not scheduled for deletion.
+    #[cfg(test)]
     pub fn compute_digest(&self, scheduled_for_deletion: &HashSet<&ChitchatId>) -> Digest {
-        Digest {
-            node_digests: self
-                .node_states
-                .iter()
-                .filter(|(chitchat_id, _)| !scheduled_for_deletion.contains(chitchat_id))
-                .map(|(chitchat_id, node_state)| (chitchat_id.clone(), node_state.digest()))
-                .collect(),
-        }
+        self.digest_of(
+            self.node_states
+                .keys()
+                .filter(|chitchat_id| !scheduled_for_deletion.contains(chitchat_id)),
+        )
     }
 
     pub fn gc_keys_marked_for_deletion(&mut self, marked_for_deletion_grace_period: Duration) {
@@ -626,19 +640,25 @@ impl ClusterState {
         }
     }
 
-    /// Implements the Scuttlebutt reconciliation with the scuttle-depth ordering.
+    /// Implements the Scuttlebutt reconciliation with the scuttle-depth ordering, for the peer
+    /// that sent `digest`.
     ///
-    /// Nodes that are scheduled for deletion (as passed by argument) are not shared.
-    pub fn compute_partial_delta_respecting_mtu(
+    /// Live nodes come before every other one. Nodes that are scheduled for deletion and nodes
+    /// the peer does not know are not shared.
+    pub(crate) fn compute_partial_delta_respecting_mtu(
         &self,
         digest: &Digest,
         mtu: usize,
-        scheduled_for_deletion: &HashSet<&ChitchatId>,
+        scope: &DeltaScope,
     ) -> Delta {
+        if mtu < DeltaSerializer::MIN_MTU {
+            // There is no room for even one node.
+            return Delta::default();
+        }
         let mut stale_nodes = SortedStaleNodes::default();
 
         for (chitchat_id, node_state) in &self.node_states {
-            if scheduled_for_deletion.contains(chitchat_id) {
+            if scope.scheduled_for_deletion.contains(chitchat_id) {
                 continue;
             }
 
@@ -651,6 +671,9 @@ impl ClusterState {
             if node_state.max_version <= digest_max_version {
                 // Our version is actually older than the version of the digest.
                 // We have no update to offer.
+                continue;
+            }
+            if !scope.is_known_to_peer(digest, chitchat_id) {
                 continue;
             }
 
@@ -669,7 +692,11 @@ impl ClusterState {
                 digest_max_version
             };
 
-            stale_nodes.offer(chitchat_id, node_state, from_version_excluded);
+            if (scope.is_live)(chitchat_id) {
+                stale_nodes.offer_live(chitchat_id, node_state, from_version_excluded);
+            } else {
+                stale_nodes.offer(chitchat_id, node_state, from_version_excluded);
+            }
         }
         let mut delta_serializer = DeltaSerializer::with_mtu(mtu);
 
@@ -705,6 +732,43 @@ impl ClusterState {
     /// Returns the last heartbeat if the node was deleted and already garbage collected.
     pub fn last_heartbeat_if_deleted(&self, chitchat_id: &ChitchatId) -> Option<Heartbeat> {
         self.garbage_collected_nodes.peek(chitchat_id).copied()
+    }
+}
+
+/// Which nodes a delta may share with a peer, and which come first.
+pub(crate) struct DeltaScope<'a> {
+    /// Nodes about to be deleted, which are not shared anymore.
+    pub(crate) scheduled_for_deletion: &'a HashSet<&'a ChitchatId>,
+    /// Whether a node is considered live. The state of live nodes is sent first.
+    pub(crate) is_live: &'a dyn Fn(&ChitchatId) -> bool,
+    /// The digest this node sends along with the delta, if it leaves nodes out. A peer ignores the
+    /// state of a node that neither it nor its own digest describes.
+    pub(crate) own_digest: Option<&'a Digest>,
+}
+
+#[cfg(test)]
+impl<'a> DeltaScope<'a> {
+    /// A scope which shares every node that is not scheduled for deletion, as if the delta went
+    /// without a digest.
+    pub(crate) fn for_test(
+        scheduled_for_deletion: &'a HashSet<&'a ChitchatId>,
+        is_live: &'a dyn Fn(&ChitchatId) -> bool,
+    ) -> Self {
+        Self {
+            scheduled_for_deletion,
+            is_live,
+            own_digest: None,
+        }
+    }
+}
+
+impl DeltaScope<'_> {
+    /// Returns whether the peer that sent `peer_digest` knows the node and so applies its state.
+    fn is_known_to_peer(&self, peer_digest: &Digest, chitchat_id: &ChitchatId) -> bool {
+        peer_digest.describes(chitchat_id)
+            || self
+                .own_digest
+                .is_none_or(|own_digest| own_digest.describes(chitchat_id))
     }
 }
 
@@ -748,9 +812,10 @@ impl PartialOrd for Staleness {
     }
 }
 
-/// Sorts the stale nodes in decreasing order of staleness.
+/// Sorts the stale nodes in decreasing order of staleness, with live nodes before every other.
 #[derive(Default)]
 struct SortedStaleNodes<'a> {
+    live_stale_nodes: BTreeMap<Staleness, Vec<StaleNode<'a>>>,
     stale_nodes: BTreeMap<Staleness, Vec<StaleNode<'a>>>,
 }
 
@@ -792,34 +857,62 @@ impl<'a> SortedStaleNodes<'a> {
         node_state: &'a NodeState,
         from_version_excluded: u64,
     ) {
-        let Some(staleness) = staleness_score(node_state, from_version_excluded) else {
-            // The node does not have any stale KV.
-            return;
-        };
-        let stale_node = StaleNode {
+        offer_stale_node(
+            &mut self.stale_nodes,
             chitchat_id,
             node_state,
             from_version_excluded,
-        };
-        self.stale_nodes
-            .entry(staleness)
-            .or_default()
-            .push(stale_node);
+        );
     }
 
-    /// Returns an iterator over the stale nodes sorted in decreasing order of staleness.
-    /// Nodes with the same level of staleness are shuffled to give them an equal opportunity to be
-    /// written into the delta.
+    /// Adds a node this node considers live to the list of stale nodes.
+    fn offer_live(
+        &mut self,
+        chitchat_id: &'a ChitchatId,
+        node_state: &'a NodeState,
+        from_version_excluded: u64,
+    ) {
+        offer_stale_node(
+            &mut self.live_stale_nodes,
+            chitchat_id,
+            node_state,
+            from_version_excluded,
+        );
+    }
+
+    /// Returns an iterator over the stale nodes sorted in decreasing order of staleness, live
+    /// nodes first. Nodes with the same level of staleness are shuffled to give them an equal
+    /// opportunity to be written into the delta.
     fn into_iter(self) -> impl Iterator<Item = StaleNode<'a>> {
         let mut rng = random_generator();
-        self.stale_nodes
+        self.live_stale_nodes
             .into_values()
             .rev()
+            .chain(self.stale_nodes.into_values().rev())
             .flat_map(move |mut stale_nodes| {
                 stale_nodes.shuffle(&mut rng);
                 stale_nodes.into_iter()
             })
     }
+}
+
+/// Adds a node to `stale_nodes`, unless it has nothing to share.
+fn offer_stale_node<'a>(
+    stale_nodes: &mut BTreeMap<Staleness, Vec<StaleNode<'a>>>,
+    chitchat_id: &'a ChitchatId,
+    node_state: &'a NodeState,
+    from_version_excluded: u64,
+) {
+    let Some(staleness) = staleness_score(node_state, from_version_excluded) else {
+        // The node does not have any stale KV.
+        return;
+    };
+    let stale_node = StaleNode {
+        chitchat_id,
+        node_state,
+        from_version_excluded,
+    };
+    stale_nodes.entry(staleness).or_default().push(stale_node);
 }
 
 /// A stale node, i.e. a node with a stale heartbeat or at least one stale key-value pair.
@@ -856,13 +949,13 @@ impl From<&ClusterState> for ClusterStateSnapshot {
 }
 
 #[cfg(not(test))]
-fn random_generator() -> impl Rng {
+pub(crate) fn random_generator() -> impl Rng {
     rand::rng()
 }
 
 // We use a deterministic random generator in tests.
 #[cfg(test)]
-fn random_generator() -> impl Rng {
+pub(crate) fn random_generator() -> impl Rng {
     use rand::SeedableRng;
     use rand::prelude::StdRng;
     StdRng::seed_from_u64(9u64)
@@ -1046,6 +1139,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![10_006, 10_004, 10_001, 10_002]
         );
+    }
+
+    #[test]
+    fn test_cluster_state_compute_delta_shares_live_nodes_first() {
+        let cluster_state = test_cluster_state();
+        let node1 = ChitchatId::for_local_test(10_001);
+        let node2 = ChitchatId::for_local_test(10_002);
+        // Nodes unknown to the peer are sorted by max version, so only its liveness can put a node
+        // first.
+        let digest = Digest::default();
+        for live_node in [&node1, &node2] {
+            let delta = cluster_state.compute_partial_delta_respecting_mtu(
+                &digest,
+                MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
+                &DeltaScope::for_test(&HashSet::new(), &|chitchat_id| chitchat_id == live_node),
+            );
+            assert_eq!(&delta.node_deltas[0].chitchat_id, live_node);
+            assert_eq!(delta.node_deltas.len(), 2);
+        }
+    }
+
+    #[test]
+    fn test_cluster_state_compute_delta_skips_nodes_the_peer_does_not_know() {
+        let cluster_state = test_cluster_state();
+        let node1 = ChitchatId::for_local_test(10_001);
+        let node2 = ChitchatId::for_local_test(10_002);
+        let mut own_digest = Digest::default();
+        own_digest.add_node(node1.clone(), Heartbeat(0), 0, 2);
+        let shared_nodes = |peer_digest: &Digest| -> Vec<ChitchatId> {
+            let scheduled_for_deletion = HashSet::new();
+            let delta = cluster_state.compute_partial_delta_respecting_mtu(
+                peer_digest,
+                MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
+                &DeltaScope {
+                    own_digest: Some(&own_digest),
+                    ..DeltaScope::for_test(&scheduled_for_deletion, &|_| false)
+                },
+            );
+            delta
+                .node_deltas
+                .into_iter()
+                .map(|node_delta| node_delta.chitchat_id)
+                .collect()
+        };
+
+        let mut peer_digest = Digest::default();
+        // Node 2 is in neither digest, so the peer could not apply its state.
+        assert_eq!(shared_nodes(&peer_digest), std::slice::from_ref(&node1));
+        // The peer knows node 2, even though this node's digest left it out.
+        peer_digest.add_node(node2.clone(), Heartbeat(0), 0, 0);
+        assert_eq!(shared_nodes(&peer_digest), [node1, node2]);
+    }
+
+    #[test]
+    fn test_cluster_state_compute_delta_with_too_little_room_is_empty() {
+        let cluster_state = test_cluster_state();
+        let digest = Digest::default();
+        let scheduled_for_deletion = HashSet::new();
+        let scope = DeltaScope::for_test(&scheduled_for_deletion, &|_| false);
+        let delta = |mtu| cluster_state.compute_partial_delta_respecting_mtu(&digest, mtu, &scope);
+        assert_eq!(delta(0), Delta::default());
+        assert_eq!(delta(DeltaSerializer::MIN_MTU - 1), Delta::default());
+        assert!(!delta(DeltaSerializer::MIN_MTU).node_deltas.is_empty());
     }
 
     #[test]
@@ -1345,13 +1501,20 @@ mod tests {
         dead_nodes: &HashSet<&ChitchatId>,
         expected_delta_atoms: &[(&ChitchatId, &str, &str, Version, bool)],
     ) {
-        let max_delta =
-            cluster_state.compute_partial_delta_respecting_mtu(digest, usize::MAX, dead_nodes);
+        let max_delta = cluster_state.compute_partial_delta_respecting_mtu(
+            digest,
+            usize::MAX,
+            &DeltaScope::for_test(dead_nodes, &|_| false),
+        );
         let mut buf = Vec::new();
         max_delta.serialize(&mut buf);
         let mut mtu_per_num_entries = Vec::new();
         for mtu in 100..buf.len() {
-            let delta = cluster_state.compute_partial_delta_respecting_mtu(digest, mtu, dead_nodes);
+            let delta = cluster_state.compute_partial_delta_respecting_mtu(
+                digest,
+                mtu,
+                &DeltaScope::for_test(dead_nodes, &|_| false),
+            );
             let num_tuples = delta.num_tuples();
             if mtu_per_num_entries.len() == num_tuples + 1 {
                 continue;
@@ -1367,13 +1530,19 @@ mod tests {
                 expected_delta.add_kv(node, key, val, version, tombstone);
             }
             {
-                let delta =
-                    cluster_state.compute_partial_delta_respecting_mtu(digest, mtu, dead_nodes);
+                let delta = cluster_state.compute_partial_delta_respecting_mtu(
+                    digest,
+                    mtu,
+                    &DeltaScope::for_test(dead_nodes, &|_| false),
+                );
                 assert_eq!(&delta, &expected_delta);
             }
             {
-                let delta =
-                    cluster_state.compute_partial_delta_respecting_mtu(digest, mtu + 1, dead_nodes);
+                let delta = cluster_state.compute_partial_delta_respecting_mtu(
+                    digest,
+                    mtu + 1,
+                    &DeltaScope::for_test(dead_nodes, &|_| false),
+                );
                 assert_eq!(&delta, &expected_delta);
             }
         }
@@ -1508,7 +1677,7 @@ mod tests {
             let delta = cluster_state.compute_partial_delta_respecting_mtu(
                 &digest,
                 MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
-                &HashSet::new(),
+                &DeltaScope::for_test(&HashSet::new(), &|_| false),
             );
             let mut expected_delta = Delta::default();
             expected_delta.add_node(node2.clone(), 0u64, 0u64);
@@ -1533,7 +1702,7 @@ mod tests {
             let delta = cluster_state.compute_partial_delta_respecting_mtu(
                 &digest,
                 MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
-                &HashSet::new(),
+                &DeltaScope::for_test(&HashSet::new(), &|_| false),
             );
             let mut expected_delta = Delta::default();
             expected_delta.add_node(node2.clone(), 0u64, 0u64);
@@ -1559,7 +1728,7 @@ mod tests {
             let delta = cluster_state.compute_partial_delta_respecting_mtu(
                 &digest,
                 MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
-                &HashSet::new(),
+                &DeltaScope::for_test(&HashSet::new(), &|_| false),
             );
             let mut expected_delta = Delta::default();
             expected_delta.add_node(node2.clone(), 0u64, 0u64);

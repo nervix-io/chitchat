@@ -103,6 +103,16 @@ impl FailureDetector {
         self.dead_nodes.keys()
     }
 
+    /// Returns whether the failure detector considers the node live.
+    pub(crate) fn is_live(&self, chitchat_id: &ChitchatId) -> bool {
+        self.live_nodes.contains(chitchat_id)
+    }
+
+    /// Returns when the failure detector declared each dead node dead.
+    pub(crate) fn times_of_death(&self) -> &HashMap<ChitchatId, Instant> {
+        &self.dead_nodes
+    }
+
     /// Returns the list of nodes considered dead by the failure detector.
     pub fn scheduled_for_deletion_nodes(&self) -> impl Iterator<Item = &ChitchatId> {
         let now = Instant::now();

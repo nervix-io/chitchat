@@ -3,11 +3,33 @@ use std::collections::BTreeMap;
 use crate::serialize::*;
 use crate::{ChitchatId, Heartbeat, Version};
 
+/// Bytes the number of entries takes at the beginning of a digest.
+pub(crate) const DIGEST_COUNT_LEN: usize = 2;
+
+/// Bytes of one digest entry besides the node's id: the node's name length, generation and gossip
+/// address, then its heartbeat, last garbage collected version and max version.
+const fn digest_entry_fixed_len(ipv6: bool) -> usize {
+    // The name's length prefix, the generation, the gossip address (one byte for its family, its
+    // 4 or 16 bytes and its port), then the three 8-byte values of the node digest.
+    let address_len = if ipv6 { 1 + 16 + 2 } else { 1 + 4 + 2 };
+    2 + 8 + address_len + NodeDigest::SERIALIZED_LEN
+}
+
+/// Returns the bytes one entry of a digest takes for a node whose id is `node_id_len` bytes long
+/// and whose gossip address is IPv6 (`ipv6`) or IPv4.
+pub const fn digest_entry_len(node_id_len: usize, ipv6: bool) -> usize {
+    digest_entry_fixed_len(ipv6) + node_id_len
+}
+
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) struct NodeDigest {
     pub(crate) heartbeat: Heartbeat,
     pub(crate) last_gc_version: Version,
     pub(crate) max_version: Version,
+}
+
+impl NodeDigest {
+    pub(crate) const SERIALIZED_LEN: usize = 3 * 8;
 }
 
 impl Serializable for NodeDigest {
@@ -45,6 +67,13 @@ impl Deserializable for NodeDigest {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Digest {
     pub(crate) node_digests: BTreeMap<ChitchatId, NodeDigest>,
+}
+
+impl Digest {
+    /// Returns whether the digest has an entry for `chitchat_id`.
+    pub(crate) fn describes(&self, chitchat_id: &ChitchatId) -> bool {
+        self.node_digests.contains_key(chitchat_id)
+    }
 }
 
 #[cfg(test)]

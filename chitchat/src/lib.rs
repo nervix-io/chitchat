@@ -13,26 +13,30 @@ mod state;
 pub mod transport;
 mod types;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::once;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use delta::Delta;
 use failure_detector::FailureDetector;
 pub use failure_detector::FailureDetectorConfig;
 pub use listener::ListenerHandle;
+use rand::seq::SliceRandom;
 pub use serialize::{Deserializable, Serializable};
 use tokio::sync::watch;
 use tokio_stream::wrappers::WatchStream;
 use tracing::{error, info, warn};
 
 pub use self::configuration::{CatchupCallback, ChitchatConfig};
+pub use self::digest::digest_entry_len;
 pub use self::state::{ClusterStateSnapshot, NodeState};
-use crate::digest::Digest;
+use crate::digest::{DIGEST_COUNT_LEN, Digest, NodeDigest};
 pub use crate::message::ChitchatMessage;
 pub use crate::server::{ChitchatHandle, spawn_chitchat};
-use crate::state::ClusterState;
+use crate::state::{ClusterState, DeltaScope, random_generator};
 pub use crate::types::{ChitchatId, DeletionStatus, Heartbeat, Version, VersionedValue};
 
 /// Maximum UDP datagram payload size (in bytes).
@@ -41,10 +45,33 @@ pub use crate::types::{ChitchatId, DeletionStatus, Heartbeat, Version, Versioned
 /// so long messages will be sent over several IP fragments of MTU size.
 ///
 /// We pick a large payload size because at the moment because
-/// we send the self digest "in full".
+/// we send the self digest "in full", unless it exceeds [`MAX_DIGEST_LEN`].
 /// An Ethernet frame size of 1400B would limit us to 20 nodes
 /// or so.
-pub(crate) const MAX_UDP_DATAGRAM_PAYLOAD_SIZE: usize = 65_507;
+pub const MAX_UDP_DATAGRAM_PAYLOAD_SIZE: usize = 65_507;
+
+/// Bytes the type of a message takes.
+const MESSAGE_TYPE_LEN: usize = 1;
+
+/// Bytes of a SynAck kept for its delta, however many nodes its digest describes. Without them, a
+/// node whose digest filled the message could not answer a peer with any state, and building its
+/// answer panicked.
+pub const DELTA_RESERVE_LEN: usize = 8 * 1024;
+
+/// The largest digest a message carries: what the message type and the reserve for a delta leave
+/// of the largest payload. A Syn's cluster id fits in the same reserve.
+///
+/// [`digest_entry_len`] gives the bytes one entry takes, after the two bytes the number of entries
+/// takes.
+pub const MAX_DIGEST_LEN: usize =
+    MAX_UDP_DATAGRAM_PAYLOAD_SIZE - MESSAGE_TYPE_LEN - DELTA_RESERVE_LEN;
+
+/// Returns how many nodes one digest describes when each of their ids takes `node_id_len` bytes and
+/// each of their gossip addresses is IPv6 (`ipv6`) or IPv4. A digest that describes more of them
+/// would not fit a message.
+pub const fn max_digest_entries(node_id_len: usize, ipv6: bool) -> usize {
+    (MAX_DIGEST_LEN - DIGEST_COUNT_LEN) / digest_entry_len(node_id_len, ipv6)
+}
 
 /// To prevent dead nodes from being recorded again after deletion,
 /// we keep a local memory of the last nodes that were garbage collected.
@@ -59,6 +86,57 @@ pub struct Chitchat {
     previous_live_nodes: HashMap<ChitchatId, Version>,
     live_nodes_watcher_tx: watch::Sender<BTreeMap<ChitchatId, NodeState>>,
     live_nodes_watcher_rx: watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
+    /// Whether the live nodes did not all fit in the last digest, so that it is logged once.
+    digest_leaves_live_nodes_out: AtomicBool,
+}
+
+/// A node's digest, with whether nodes it would otherwise share are missing from it.
+struct OwnDigest {
+    digest: Digest,
+    leaves_nodes_out: bool,
+}
+
+impl OwnDigest {
+    /// Returns the digest if it leaves nodes out.
+    fn leaving_nodes_out(&self) -> Option<&Digest> {
+        self.leaves_nodes_out.then_some(&self.digest)
+    }
+}
+
+/// The nodes a digest of a limited length describes.
+struct DigestSelection<'a> {
+    remaining_len: usize,
+    chitchat_ids: Vec<&'a ChitchatId>,
+}
+
+impl<'a> DigestSelection<'a> {
+    fn new(max_len: usize) -> Self {
+        Self {
+            remaining_len: max_len.saturating_sub(DIGEST_COUNT_LEN),
+            chitchat_ids: Vec::new(),
+        }
+    }
+
+    fn entry_len(chitchat_id: &ChitchatId) -> usize {
+        chitchat_id.serialized_len() + NodeDigest::SERIALIZED_LEN
+    }
+
+    /// Adds a node whether or not it fits.
+    fn add(&mut self, chitchat_id: &'a ChitchatId) {
+        self.remaining_len = self
+            .remaining_len
+            .saturating_sub(Self::entry_len(chitchat_id));
+        self.chitchat_ids.push(chitchat_id);
+    }
+
+    /// Adds a node if it fits, and returns whether it did.
+    fn try_add(&mut self, chitchat_id: &'a ChitchatId) -> bool {
+        if Self::entry_len(chitchat_id) > self.remaining_len {
+            return false;
+        }
+        self.add(chitchat_id);
+        true
+    }
 }
 
 impl Chitchat {
@@ -77,6 +155,7 @@ impl Chitchat {
             previous_live_nodes,
             live_nodes_watcher_tx,
             live_nodes_watcher_rx,
+            digest_leaves_live_nodes_out: AtomicBool::new(false),
         };
 
         let self_node_state = chitchat.self_node_state();
@@ -93,7 +172,13 @@ impl Chitchat {
 
     pub(crate) fn create_syn_message(&self) -> ChitchatMessage {
         let scheduled_for_deletion: HashSet<_> = self.scheduled_for_deletion_nodes().collect();
-        let digest = self.compute_digest(&scheduled_for_deletion);
+        // A Syn carries the cluster id instead of a delta.
+        let max_digest_len = MAX_UDP_DATAGRAM_PAYLOAD_SIZE
+            .saturating_sub(MESSAGE_TYPE_LEN + self.config.cluster_id.serialized_len())
+            .min(MAX_DIGEST_LEN);
+        let digest = self
+            .compute_digest(&scheduled_for_deletion, max_digest_len)
+            .digest;
         ChitchatMessage::Syn {
             cluster_id: self.config.cluster_id.clone(),
             digest,
@@ -134,15 +219,20 @@ impl Chitchat {
                 self.report_heartbeats_in_digest(&digest);
                 let scheduled_for_deletion: HashSet<_> =
                     self.scheduled_for_deletion_nodes().collect();
-                let self_digest = self.compute_digest(&scheduled_for_deletion);
-                let delta_mtu = MAX_UDP_DATAGRAM_PAYLOAD_SIZE - 1 - self_digest.serialized_len();
+                let self_digest = self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN);
+                let delta_mtu = MAX_UDP_DATAGRAM_PAYLOAD_SIZE
+                    .saturating_sub(MESSAGE_TYPE_LEN + self_digest.digest.serialized_len());
                 let delta = self.cluster_state.compute_partial_delta_respecting_mtu(
                     &digest,
                     delta_mtu,
-                    &scheduled_for_deletion,
+                    &DeltaScope {
+                        scheduled_for_deletion: &scheduled_for_deletion,
+                        is_live: &|chitchat_id| self.is_live(chitchat_id),
+                        own_digest: self_digest.leaving_nodes_out(),
+                    },
                 );
                 Some(ChitchatMessage::SynAck {
-                    digest: self_digest,
+                    digest: self_digest.digest,
                     delta,
                 })
             }
@@ -151,10 +241,16 @@ impl Chitchat {
                 self.process_delta(delta);
                 let scheduled_for_deletion =
                     self.scheduled_for_deletion_nodes().collect::<HashSet<_>>();
+                // The peer knows the nodes the Syn that started this exchange described.
+                let self_digest = self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN);
                 let delta = self.cluster_state.compute_partial_delta_respecting_mtu(
                     &digest,
-                    MAX_UDP_DATAGRAM_PAYLOAD_SIZE - 1,
-                    &scheduled_for_deletion,
+                    MAX_UDP_DATAGRAM_PAYLOAD_SIZE - MESSAGE_TYPE_LEN,
+                    &DeltaScope {
+                        scheduled_for_deletion: &scheduled_for_deletion,
+                        is_live: &|chitchat_id| self.is_live(chitchat_id),
+                        own_digest: self_digest.leaving_nodes_out(),
+                    },
                 );
                 Some(ChitchatMessage::Ack { delta })
             }
@@ -313,6 +409,11 @@ impl Chitchat {
         &self.config.chitchat_id
     }
 
+    /// Returns whether this node considers the node live. It always considers itself live.
+    fn is_live(&self, chitchat_id: &ChitchatId) -> bool {
+        chitchat_id == self.self_chitchat_id() || self.failure_detector.is_live(chitchat_id)
+    }
+
     /// Returns a serializable snapshot of the cluster state.
     pub fn state_snapshot(&self) -> ClusterStateSnapshot {
         ClusterStateSnapshot::from(&self.cluster_state)
@@ -414,10 +515,105 @@ impl Chitchat {
         &self.cluster_state
     }
 
-    /// Computes the node's digest.
-    fn compute_digest(&self, scheduled_for_deletion_nodes: &HashSet<&ChitchatId>) -> Digest {
-        self.cluster_state
-            .compute_digest(scheduled_for_deletion_nodes)
+    /// Computes this node's digest, which is at most `max_len` bytes long.
+    ///
+    /// It describes every node this node shares if they fit. Otherwise it describes this node and
+    /// then as many others as fit, most important first: the nodes this node considers live, the
+    /// nodes it has not assessed yet, and the nodes it considers dead, from the latest death to the
+    /// earliest. Nodes scheduled for deletion are never described.
+    ///
+    /// When the live nodes do not all fit, each digest describes a random part of them, so that
+    /// all of them are described over several messages.
+    fn compute_digest(
+        &self,
+        scheduled_for_deletion: &HashSet<&ChitchatId>,
+        max_len: usize,
+    ) -> OwnDigest {
+        let is_shared = |chitchat_id: &&ChitchatId| !scheduled_for_deletion.contains(chitchat_id);
+        let shared_len: usize = self
+            .cluster_state
+            .nodes()
+            .filter(is_shared)
+            .map(DigestSelection::entry_len)
+            .sum();
+        if DIGEST_COUNT_LEN + shared_len <= max_len {
+            self.report_live_nodes_left_out(0);
+            return OwnDigest {
+                digest: self
+                    .cluster_state
+                    .digest_of(self.cluster_state.nodes().filter(is_shared)),
+                leaves_nodes_out: false,
+            };
+        }
+
+        let self_chitchat_id = self.self_chitchat_id();
+        let times_of_death = self.failure_detector.times_of_death();
+        let mut live_chitchat_ids = Vec::new();
+        let mut other_chitchat_ids = Vec::new();
+        for chitchat_id in self.cluster_state.nodes().filter(is_shared) {
+            if chitchat_id == self_chitchat_id {
+                continue;
+            }
+            if self.failure_detector.is_live(chitchat_id) {
+                live_chitchat_ids.push(chitchat_id);
+            } else {
+                let time_of_death = times_of_death.get(chitchat_id).copied();
+                other_chitchat_ids.push((chitchat_id, time_of_death));
+            }
+        }
+
+        let mut selection = DigestSelection::new(max_len);
+        // The peers learn this node's heartbeat from its own entry.
+        selection.add(self_chitchat_id);
+
+        let live_len: usize = live_chitchat_ids
+            .iter()
+            .copied()
+            .map(DigestSelection::entry_len)
+            .sum();
+        if live_len > selection.remaining_len {
+            live_chitchat_ids.shuffle(&mut random_generator());
+        }
+        let mut num_live_nodes_left_out = 0;
+        for chitchat_id in live_chitchat_ids {
+            if !selection.try_add(chitchat_id) {
+                num_live_nodes_left_out += 1;
+            }
+        }
+        self.report_live_nodes_left_out(num_live_nodes_left_out);
+
+        // Nodes that were never assessed come first, then the most recently dead ones.
+        other_chitchat_ids.sort_unstable_by_key(|&(chitchat_id, time_of_death)| {
+            (time_of_death.is_some(), Reverse(time_of_death), chitchat_id)
+        });
+        for (chitchat_id, _) in other_chitchat_ids {
+            selection.try_add(chitchat_id);
+        }
+        OwnDigest {
+            digest: self.cluster_state.digest_of(selection.chitchat_ids),
+            leaves_nodes_out: true,
+        }
+    }
+
+    /// Logs when the live nodes stop, or start again, to all fit in a digest.
+    fn report_live_nodes_left_out(&self, num_live_nodes_left_out: usize) {
+        let leaves_out = num_live_nodes_left_out > 0;
+        if self
+            .digest_leaves_live_nodes_out
+            .swap(leaves_out, Ordering::Relaxed)
+            == leaves_out
+        {
+            return;
+        }
+        if leaves_out {
+            warn!(
+                num_live_nodes_left_out,
+                "the live nodes do not all fit in a gossip digest, so each digest describes a \
+                 part of them"
+            );
+        } else {
+            info!("the live nodes all fit in a gossip digest again");
+        }
     }
 
     /// Subscribes a callback that will be called every time a key matching the supplied prefix
@@ -598,6 +794,290 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Returns the widest node identity there is: a 128-byte name and an IPv6 address.
+    fn widest_chitchat_id(index: usize) -> ChitchatId {
+        let node_id = format!("{index:0>128}");
+        assert_eq!(node_id.len(), 128);
+        let gossip_advertise_addr: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, 1_000).into();
+        ChitchatId::new(node_id, index as u64, gossip_advertise_addr)
+    }
+
+    fn new_chitchat(port: u16) -> Chitchat {
+        Chitchat::with_chitchat_id_and_seeds(
+            ChitchatConfig::for_test(port),
+            watch::channel(Default::default()).1,
+            Vec::new(),
+        )
+    }
+
+    /// Adds nodes this node never heard a heartbeat from.
+    fn add_nodes(chitchat: &mut Chitchat, chitchat_ids: impl IntoIterator<Item = ChitchatId>) {
+        for chitchat_id in chitchat_ids {
+            chitchat.cluster_state.node_state_mut_or_init(&chitchat_id);
+        }
+    }
+
+    /// Adds nodes the failure detector declares dead now.
+    fn add_dead_nodes(chitchat: &mut Chitchat, chitchat_ids: impl IntoIterator<Item = ChitchatId>) {
+        add_nodes(chitchat, chitchat_ids);
+        chitchat.update_nodes_liveness();
+    }
+
+    /// Adds nodes the failure detector considers live. The clock has to be paused.
+    async fn add_live_nodes(
+        chitchat: &mut Chitchat,
+        chitchat_ids: impl IntoIterator<Item = ChitchatId> + Clone,
+    ) {
+        // The first heartbeat only sets the value, and the detector needs an interval.
+        for heartbeat in 1..=3 {
+            for chitchat_id in chitchat_ids.clone() {
+                chitchat.report_heartbeat(&chitchat_id, Heartbeat(heartbeat));
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        chitchat.update_nodes_liveness();
+    }
+
+    fn digest_chitchat_ids(digest: &Digest) -> Vec<&ChitchatId> {
+        digest.node_digests.keys().collect()
+    }
+
+    fn compute_digest(chitchat: &Chitchat, max_len: usize) -> Digest {
+        let scheduled_for_deletion: HashSet<_> = chitchat.scheduled_for_deletion_nodes().collect();
+        chitchat
+            .compute_digest(&scheduled_for_deletion, max_len)
+            .digest
+    }
+
+    /// The length of a digest with `num_entries` entries of nodes named like the test nodes, which
+    /// all have a 10-byte name and an IPv4 address.
+    fn digest_len(num_entries: usize) -> usize {
+        DIGEST_COUNT_LEN + num_entries * digest_entry_len(10, false)
+    }
+
+    #[test]
+    fn test_max_digest_entries() {
+        // 128-byte names and IPv6 addresses, the widest entry.
+        assert_eq!(max_digest_entries(128, true), 316);
+        assert_eq!(max_digest_entries(10, false), 1_123);
+        for (node_id_len, ipv6) in [(128, true), (128, false), (10, true), (10, false)] {
+            let max_entries = max_digest_entries(node_id_len, ipv6);
+            let digest_len =
+                |num_entries| DIGEST_COUNT_LEN + num_entries * digest_entry_len(node_id_len, ipv6);
+            assert!(digest_len(max_entries) <= MAX_DIGEST_LEN);
+            assert!(digest_len(max_entries + 1) > MAX_DIGEST_LEN);
+        }
+    }
+
+    #[test]
+    fn test_digest_entry_len() {
+        let digest = Digest::default();
+        assert_eq!(digest.serialized_len(), DIGEST_COUNT_LEN);
+        for (chitchat_id, node_id_len, ipv6) in [
+            (ChitchatId::for_local_test(10_001), 10, false),
+            (widest_chitchat_id(1), 128, true),
+        ] {
+            let mut digest = Digest::default();
+            digest.add_node(chitchat_id, Heartbeat(1), 2, 3);
+            assert_eq!(
+                digest.serialized_len(),
+                DIGEST_COUNT_LEN + digest_entry_len(node_id_len, ipv6)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_digest_describes_the_most_important_nodes_that_fit() {
+        tokio::time::pause();
+        let mut chitchat = new_chitchat(10_000);
+        let self_id = ChitchatId::for_local_test(10_000);
+        let old_dead_id = ChitchatId::for_local_test(10_001);
+        let new_dead_id = ChitchatId::for_local_test(10_002);
+        let live_id = ChitchatId::for_local_test(10_003);
+        let unassessed_id = ChitchatId::for_local_test(10_004);
+        add_dead_nodes(&mut chitchat, [old_dead_id.clone()]);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        add_dead_nodes(&mut chitchat, [new_dead_id.clone()]);
+        add_live_nodes(&mut chitchat, [live_id.clone()]).await;
+        add_nodes(&mut chitchat, [unassessed_id.clone()]);
+
+        let by_importance = [
+            &self_id,
+            &live_id,
+            &unassessed_id,
+            &new_dead_id,
+            &old_dead_id,
+        ];
+        for num_nodes in 1..=by_importance.len() {
+            let digest = compute_digest(&chitchat, digest_len(num_nodes));
+            let mut expected_nodes = by_importance[..num_nodes].to_vec();
+            expected_nodes.sort_unstable();
+            assert_eq!(digest_chitchat_ids(&digest), expected_nodes);
+        }
+
+        // One byte less and the last node does not fit.
+        let digest = compute_digest(&chitchat, digest_len(5) - 1);
+        assert!(!digest.describes(&old_dead_id));
+        // This node is described whatever the length.
+        let digest = compute_digest(&chitchat, 0);
+        assert_eq!(digest_chitchat_ids(&digest), [&self_id]);
+    }
+
+    #[tokio::test]
+    async fn test_digest_leaves_out_nodes_scheduled_for_deletion() {
+        tokio::time::pause();
+        let mut chitchat = new_chitchat(10_000);
+        let dead_id = ChitchatId::for_local_test(10_001);
+        add_dead_nodes(&mut chitchat, [dead_id.clone()]);
+        assert!(compute_digest(&chitchat, MAX_DIGEST_LEN).describes(&dead_id));
+        tokio::time::advance(Duration::from_secs(13 * 60 * 60)).await;
+        assert!(!compute_digest(&chitchat, MAX_DIGEST_LEN).describes(&dead_id));
+    }
+
+    #[tokio::test]
+    async fn test_digest_length_with_more_nodes_than_fit() {
+        tokio::time::pause();
+        let mut chitchat = new_chitchat(10_000);
+        let self_id = ChitchatId::for_local_test(10_000);
+        add_dead_nodes(&mut chitchat, (0..2_000).map(widest_chitchat_id));
+        let digest = compute_digest(&chitchat, MAX_DIGEST_LEN);
+        let digest_len = digest.serialized_len();
+        assert!(digest.describes(&self_id));
+        assert!(digest_len <= MAX_DIGEST_LEN);
+        // Not a single more node fits.
+        assert!(digest_len + digest_entry_len(128, true) > MAX_DIGEST_LEN);
+    }
+
+    #[tokio::test]
+    async fn test_digest_describes_a_part_of_the_live_nodes_when_not_all_fit() {
+        tokio::time::pause();
+        let mut chitchat = new_chitchat(10_000);
+        let self_id = ChitchatId::for_local_test(10_000);
+        let live_ids: Vec<ChitchatId> = (0..400).map(widest_chitchat_id).collect();
+        add_live_nodes(&mut chitchat, live_ids.clone()).await;
+        let dead_id = widest_chitchat_id(400);
+        add_dead_nodes(&mut chitchat, [dead_id.clone()]);
+
+        let digest = compute_digest(&chitchat, MAX_DIGEST_LEN);
+        assert!(digest.describes(&self_id));
+        let num_live_ids = live_ids
+            .iter()
+            .filter(|live_id| digest.describes(live_id))
+            .count();
+        let num_live_ids_that_fit =
+            (MAX_DIGEST_LEN - DIGEST_COUNT_LEN - digest_entry_len(10, false))
+                / digest_entry_len(128, true);
+        assert_eq!(num_live_ids, num_live_ids_that_fit);
+        assert!(num_live_ids < live_ids.len());
+        // Live nodes leave no room for dead ones.
+        assert!(!digest.describes(&dead_id));
+
+        // Once the live nodes all fit, they are all described, and the dead one is too when one
+        // more entry fits.
+        let mut chitchat = new_chitchat(10_000);
+        let live_ids: Vec<ChitchatId> = live_ids
+            .into_iter()
+            .take(num_live_ids_that_fit - 1)
+            .collect();
+        add_live_nodes(&mut chitchat, live_ids.clone()).await;
+        add_dead_nodes(&mut chitchat, [dead_id.clone()]);
+        let digest = compute_digest(&chitchat, MAX_DIGEST_LEN);
+        assert!(live_ids.iter().all(|live_id| digest.describes(live_id)));
+        assert!(digest.describes(&dead_id));
+    }
+
+    /// Asserts that a message fits the payload the peers accept, after its 3-byte header.
+    #[track_caller]
+    fn assert_fits_a_message(message: &ChitchatMessage) {
+        assert!(message.serialized_len() <= 3 + MAX_UDP_DATAGRAM_PAYLOAD_SIZE);
+    }
+
+    #[test]
+    fn test_messages_fit_a_datagram_however_many_nodes_there_are() {
+        // Far more runs than any digest describes: 1,000 nodes, or 10 restarts of 100 nodes.
+        let mut initiator = new_chitchat(10_001);
+        add_dead_nodes(&mut initiator, (0..1_000).map(widest_chitchat_id));
+        let mut responder = new_chitchat(10_002);
+        add_dead_nodes(&mut responder, (1_000..2_000).map(widest_chitchat_id));
+        responder.self_node_state().set("key", "value");
+
+        let syn = initiator.create_syn_message();
+        assert_fits_a_message(&syn);
+        let syn_ack = responder.process_message(syn).unwrap();
+        assert_fits_a_message(&syn_ack);
+        let ack = initiator.process_message(syn_ack).unwrap();
+        assert_fits_a_message(&ack);
+        responder.process_message(ack);
+        // The responder's own state still gets through.
+        assert_eq!(
+            initiator
+                .node_state(responder.self_chitchat_id())
+                .unwrap()
+                .get("key"),
+            Some("value")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_servers_gossip_with_more_dead_nodes_than_a_digest_describes() {
+        // The largest message, after its 3-byte header.
+        let transport = ChannelTransport::with_mtu(3 + MAX_UDP_DATAGRAM_PAYLOAD_SIZE);
+        let chitchat_ids: Vec<ChitchatId> =
+            (50_001..=50_002).map(ChitchatId::for_local_test).collect();
+        let mut nodes = Vec::new();
+        for chitchat_id in &chitchat_ids {
+            let seed_nodes = chitchat_ids
+                .iter()
+                .filter(|peer_id| *peer_id != chitchat_id)
+                .map(|peer_id| peer_id.gossip_advertise_addr.to_string())
+                .collect();
+            let mut config = ChitchatConfig::for_test(chitchat_id.gossip_advertise_addr.port());
+            config.gossip_interval = Duration::from_millis(50);
+            config.seed_nodes = seed_nodes;
+            config.failure_detector_config.phi_threshold = 5.0;
+            config.failure_detector_config.initial_interval = Duration::from_millis(100);
+            let node = start_node_with_config(&transport, config).await;
+            let key = format!("key-of-{}", chitchat_id.node_id);
+            node.with_chitchat(|chitchat| {
+                // Far more runs than a digest describes.
+                add_dead_nodes(chitchat, (0..1_000).map(widest_chitchat_id));
+                chitchat.self_node_state().set(&key, "value");
+            })
+            .await;
+            nodes.push(node);
+        }
+        wait_for_chitchat_state(nodes[0].chitchat(), &chitchat_ids).await;
+        wait_for_chitchat_state(nodes[1].chitchat(), &chitchat_ids).await;
+
+        // Each node's state reaches the other.
+        let key = format!("key-of-{}", chitchat_ids[0].node_id);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let value = nodes[1]
+                    .with_chitchat(|chitchat| {
+                        let node_state = chitchat.node_state(&chitchat_ids[0])?;
+                        node_state.get(&key).map(str::to_string)
+                    })
+                    .await;
+                if value.as_deref() == Some("value") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Both servers still run.
+        for node in &nodes {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), node.termination_watcher())
+                    .await
+                    .is_err()
+            );
+        }
+        shutdown_nodes(nodes).await.unwrap();
     }
 
     #[test]
