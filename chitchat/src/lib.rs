@@ -66,6 +66,13 @@ pub const DELTA_RESERVE_LEN: usize = 8 * 1024;
 pub const MAX_DIGEST_LEN: usize =
     MAX_UDP_DATAGRAM_PAYLOAD_SIZE - MESSAGE_TYPE_LEN - DELTA_RESERVE_LEN;
 
+/// Returns how many nodes one digest describes when each of their ids takes `node_id_len` bytes and
+/// each of their gossip addresses is IPv6 (`ipv6`) or IPv4. A digest that describes more of them
+/// would not fit a message.
+pub const fn max_digest_entries(node_id_len: usize, ipv6: bool) -> usize {
+    (MAX_DIGEST_LEN - DIGEST_COUNT_LEN) / digest_entry_len(node_id_len, ipv6)
+}
+
 /// To prevent dead nodes from being recorded again after deletion,
 /// we keep a local memory of the last nodes that were garbage collected.
 pub(crate) const GARBAGE_COLLECTED_NODE_HISTORY_SIZE: NonZeroUsize =
@@ -848,6 +855,20 @@ mod tests {
     /// all have a 10-byte name and an IPv4 address.
     fn digest_len(num_entries: usize) -> usize {
         DIGEST_COUNT_LEN + num_entries * digest_entry_len(10, false)
+    }
+
+    #[test]
+    fn test_max_digest_entries() {
+        // 128-byte names and IPv6 addresses, the widest entry.
+        assert_eq!(max_digest_entries(128, true), 316);
+        assert_eq!(max_digest_entries(10, false), 1_123);
+        for (node_id_len, ipv6) in [(128, true), (128, false), (10, true), (10, false)] {
+            let max_entries = max_digest_entries(node_id_len, ipv6);
+            let digest_len =
+                |num_entries| DIGEST_COUNT_LEN + num_entries * digest_entry_len(node_id_len, ipv6);
+            assert!(digest_len(max_entries) <= MAX_DIGEST_LEN);
+            assert!(digest_len(max_entries + 1) > MAX_DIGEST_LEN);
+        }
     }
 
     #[test]
