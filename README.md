@@ -30,6 +30,13 @@ we use phi-accrual detection to dynamically compute a threshold.
 We also abuse `chitchat` in Quickwit and use it like a reliable broadcast,
 with different caveats.
 
+## Seeded tests
+
+Enable the `seeded-gossip` feature and start each server with
+`spawn_chitchat_with_seed` to repeat gossip choices in a test. The seed is
+per server. A replay must supply the same configuration and input events
+and control the network, clock, and runtime scheduling separately.
+
 # References
 
 - ScuttleButt paper: https://www.cs.cornell.edu/home/rvr/papers/flowgossip.pdf

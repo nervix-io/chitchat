@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use crate::delta::{Delta, DeltaSerializer, NodeDelta};
 use crate::digest::{Digest, NodeDigest};
 use crate::listener::Listeners;
+use crate::randomness::MessageRandomness;
 use crate::types::{DeletionStatus, DeletionStatusMutation};
 use crate::{
     ChitchatId, GARBAGE_COLLECTED_NODE_HISTORY_SIZE, Heartbeat, KeyChangeEvent, Version,
@@ -640,16 +641,27 @@ impl ClusterState {
         }
     }
 
-    /// Implements the Scuttlebutt reconciliation with the scuttle-depth ordering, for the peer
-    /// that sent `digest`.
-    ///
-    /// Live nodes come before every other one. Nodes that are scheduled for deletion and nodes
-    /// the peer does not know are not shared.
+    #[cfg(test)]
     pub(crate) fn compute_partial_delta_respecting_mtu(
         &self,
         digest: &Digest,
         mtu: usize,
         scope: &DeltaScope,
+    ) -> Delta {
+        self.compute_partial_delta(digest, mtu, scope, &mut MessageRandomness::default())
+    }
+
+    /// Implements the Scuttlebutt reconciliation with the scuttle-depth ordering, for the peer
+    /// that sent `digest`.
+    ///
+    /// Live nodes come before every other one. Nodes that are scheduled for deletion and nodes
+    /// the peer does not know are not shared.
+    pub(crate) fn compute_partial_delta(
+        &self,
+        digest: &Digest,
+        mtu: usize,
+        scope: &DeltaScope,
+        randomness: &mut MessageRandomness,
     ) -> Delta {
         if mtu < DeltaSerializer::MIN_MTU {
             // There is no room for even one node.
@@ -700,7 +712,7 @@ impl ClusterState {
         }
         let mut delta_serializer = DeltaSerializer::with_mtu(mtu);
 
-        for stale_node in stale_nodes.into_iter() {
+        for stale_node in stale_nodes.shuffled(randomness.rng()) {
             if !delta_serializer.try_add_node(
                 stale_node.chitchat_id.clone(),
                 stale_node.node_state.last_gc_version,
@@ -883,8 +895,7 @@ impl<'a> SortedStaleNodes<'a> {
     /// Returns an iterator over the stale nodes sorted in decreasing order of staleness, live
     /// nodes first. Nodes with the same level of staleness are shuffled to give them an equal
     /// opportunity to be written into the delta.
-    fn into_iter(self) -> impl Iterator<Item = StaleNode<'a>> {
-        let mut rng = random_generator();
+    fn shuffled(self, mut rng: impl Rng) -> impl Iterator<Item = StaleNode<'a>> {
         self.live_stale_nodes
             .into_values()
             .rev()
@@ -948,19 +959,6 @@ impl From<&ClusterState> for ClusterStateSnapshot {
     }
 }
 
-#[cfg(not(test))]
-pub(crate) fn random_generator() -> impl Rng {
-    rand::rng()
-}
-
-// We use a deterministic random generator in tests.
-#[cfg(test)]
-pub(crate) fn random_generator() -> impl Rng {
-    use rand::SeedableRng;
-    use rand::prelude::StdRng;
-    StdRng::seed_from_u64(9u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,7 +1009,12 @@ mod tests {
     #[test]
     fn test_sorted_stale_nodes_empty() {
         let stale_nodes = SortedStaleNodes::default();
-        assert!(stale_nodes.into_iter().next().is_none());
+        assert!(
+            stale_nodes
+                .shuffled(MessageRandomness::default().rng())
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1134,7 +1137,7 @@ mod tests {
         // 1 stale values
         assert_eq!(
             stale_nodes
-                .into_iter()
+                .shuffled(MessageRandomness::default().rng())
                 .map(|stale_node| stale_node.chitchat_id.gossip_advertise_addr.port())
                 .collect::<Vec<_>>(),
             vec![10_006, 10_004, 10_001, 10_002]
@@ -1158,6 +1161,35 @@ mod tests {
             assert_eq!(&delta.node_deltas[0].chitchat_id, live_node);
             assert_eq!(delta.node_deltas.len(), 2);
         }
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    #[test]
+    fn seeded_delta_repeats_the_order_of_equally_stale_nodes() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+
+        let mut state = ClusterState::default();
+        for port in 10_001..=10_008 {
+            let node = ChitchatId::for_local_test(port);
+            state.node_state_mut_or_init(&node).set("key", "value");
+        }
+        let digest = Digest::default();
+        let scheduled = HashSet::new();
+        let scope = DeltaScope::for_test(&scheduled, &|_| true);
+        let delta = |seed| {
+            let mut randomness = MessageRandomness::seeded(SmallRng::seed_from_u64(seed));
+            state.compute_partial_delta(
+                &digest,
+                MAX_UDP_DATAGRAM_PAYLOAD_SIZE,
+                &scope,
+                &mut randomness,
+            )
+        };
+        let first = delta(71);
+        assert_eq!(first.node_deltas.len(), 8);
+        assert_eq!(first, delta(71));
+        assert_ne!(first, delta(72));
     }
 
     #[test]
