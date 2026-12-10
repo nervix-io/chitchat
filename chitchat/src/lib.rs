@@ -7,6 +7,7 @@ mod digest;
 mod failure_detector;
 mod listener;
 mod message;
+mod randomness;
 pub(crate) mod serialize;
 mod server;
 mod state;
@@ -35,8 +36,12 @@ pub use self::digest::digest_entry_len;
 pub use self::state::{ClusterStateSnapshot, NodeState};
 use crate::digest::{DIGEST_COUNT_LEN, Digest, NodeDigest};
 pub use crate::message::ChitchatMessage;
+use crate::randomness::MessageRandomness;
+use crate::server::MemberOrder;
+#[cfg(feature = "seeded-gossip")]
+pub use crate::server::spawn_chitchat_with_seed;
 pub use crate::server::{ChitchatHandle, spawn_chitchat};
-use crate::state::{ClusterState, DeltaScope, random_generator};
+use crate::state::{ClusterState, DeltaScope};
 pub use crate::types::{ChitchatId, DeletionStatus, Heartbeat, Version, VersionedValue};
 
 /// Maximum UDP datagram payload size (in bytes).
@@ -170,14 +175,19 @@ impl Chitchat {
         chitchat
     }
 
+    #[cfg(test)]
     pub(crate) fn create_syn_message(&self) -> ChitchatMessage {
+        self.syn_message(&mut MessageRandomness::default())
+    }
+
+    pub(crate) fn syn_message(&self, randomness: &mut MessageRandomness) -> ChitchatMessage {
         let scheduled_for_deletion: HashSet<_> = self.scheduled_for_deletion_nodes().collect();
         // A Syn carries the cluster id instead of a delta.
         let max_digest_len = MAX_UDP_DATAGRAM_PAYLOAD_SIZE
             .saturating_sub(MESSAGE_TYPE_LEN + self.config.cluster_id.serialized_len())
             .min(MAX_DIGEST_LEN);
         let digest = self
-            .compute_digest(&scheduled_for_deletion, max_digest_len)
+            .compute_digest(&scheduled_for_deletion, max_digest_len, randomness)
             .digest;
         ChitchatMessage::Syn {
             cluster_id: self.config.cluster_id.clone(),
@@ -203,7 +213,16 @@ impl Chitchat {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn process_message(&mut self, msg: ChitchatMessage) -> Option<ChitchatMessage> {
+        self.reply_to_message(msg, &mut MessageRandomness::default())
+    }
+
+    pub(crate) fn reply_to_message(
+        &mut self,
+        msg: ChitchatMessage,
+        randomness: &mut MessageRandomness,
+    ) -> Option<ChitchatMessage> {
         self.update_self_heartbeat();
 
         match msg {
@@ -219,10 +238,11 @@ impl Chitchat {
                 self.report_heartbeats_in_digest(&digest);
                 let scheduled_for_deletion: HashSet<_> =
                     self.scheduled_for_deletion_nodes().collect();
-                let self_digest = self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN);
+                let self_digest =
+                    self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN, randomness);
                 let delta_mtu = MAX_UDP_DATAGRAM_PAYLOAD_SIZE
                     .saturating_sub(MESSAGE_TYPE_LEN + self_digest.digest.serialized_len());
-                let delta = self.cluster_state.compute_partial_delta_respecting_mtu(
+                let delta = self.cluster_state.compute_partial_delta(
                     &digest,
                     delta_mtu,
                     &DeltaScope {
@@ -230,6 +250,7 @@ impl Chitchat {
                         is_live: &|chitchat_id| self.is_live(chitchat_id),
                         own_digest: self_digest.leaving_nodes_out(),
                     },
+                    randomness,
                 );
                 Some(ChitchatMessage::SynAck {
                     digest: self_digest.digest,
@@ -242,8 +263,9 @@ impl Chitchat {
                 let scheduled_for_deletion =
                     self.scheduled_for_deletion_nodes().collect::<HashSet<_>>();
                 // The peer knows the nodes the Syn that started this exchange described.
-                let self_digest = self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN);
-                let delta = self.cluster_state.compute_partial_delta_respecting_mtu(
+                let self_digest =
+                    self.compute_digest(&scheduled_for_deletion, MAX_DIGEST_LEN, randomness);
+                let delta = self.cluster_state.compute_partial_delta(
                     &digest,
                     MAX_UDP_DATAGRAM_PAYLOAD_SIZE - MESSAGE_TYPE_LEN,
                     &DeltaScope {
@@ -251,6 +273,7 @@ impl Chitchat {
                         is_live: &|chitchat_id| self.is_live(chitchat_id),
                         own_digest: self_digest.leaving_nodes_out(),
                     },
+                    randomness,
                 );
                 Some(ChitchatMessage::Ack { delta })
             }
@@ -300,9 +323,14 @@ impl Chitchat {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn update_nodes_liveness(&mut self) {
+        self.update_membership(MemberOrder::Unspecified);
+    }
+
     /// Marks the node as dead or alive depending on the new phi values and updates the live nodes
     /// watcher accordingly.
-    pub(crate) fn update_nodes_liveness(&mut self) {
+    pub(crate) fn update_membership(&mut self, member_order: MemberOrder) {
         for chitchat_id in self.cluster_state.nodes() {
             if chitchat_id != self.self_chitchat_id() {
                 self.failure_detector.update_node_liveness(chitchat_id);
@@ -340,7 +368,9 @@ impl Chitchat {
             }
         }
         // Perform garbage collection.
-        let garbage_collected_nodes = self.failure_detector.garbage_collect();
+        // Removal order determines which members fit in the bounded history of collected nodes.
+        let garbage_collected_nodes =
+            member_order.collected_nodes(self.failure_detector.garbage_collect());
         for chitchat_id in &garbage_collected_nodes {
             if chitchat_id != self.self_chitchat_id() {
                 self.cluster_state.remove_node(chitchat_id);
@@ -528,6 +558,7 @@ impl Chitchat {
         &self,
         scheduled_for_deletion: &HashSet<&ChitchatId>,
         max_len: usize,
+        randomness: &mut MessageRandomness,
     ) -> OwnDigest {
         let is_shared = |chitchat_id: &&ChitchatId| !scheduled_for_deletion.contains(chitchat_id);
         let shared_len: usize = self
@@ -572,7 +603,7 @@ impl Chitchat {
             .map(DigestSelection::entry_len)
             .sum();
         if live_len > selection.remaining_len {
-            live_chitchat_ids.shuffle(&mut random_generator());
+            live_chitchat_ids.shuffle(&mut randomness.rng());
         }
         let mut num_live_nodes_left_out = 0;
         for chitchat_id in live_chitchat_ids {
@@ -847,7 +878,11 @@ mod tests {
     fn compute_digest(chitchat: &Chitchat, max_len: usize) -> Digest {
         let scheduled_for_deletion: HashSet<_> = chitchat.scheduled_for_deletion_nodes().collect();
         chitchat
-            .compute_digest(&scheduled_for_deletion, max_len)
+            .compute_digest(
+                &scheduled_for_deletion,
+                max_len,
+                &mut MessageRandomness::default(),
+            )
             .digest
     }
 
@@ -855,6 +890,31 @@ mod tests {
     /// all have a 10-byte name and an IPv4 address.
     fn digest_len(num_entries: usize) -> usize {
         DIGEST_COUNT_LEN + num_entries * digest_entry_len(10, false)
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    #[tokio::test(start_paused = true)]
+    async fn seeded_digest_repeats_which_live_nodes_fit() {
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+
+        let mut chitchat = new_chitchat(10_000);
+        add_live_nodes(
+            &mut chitchat,
+            (10_001..=10_016).map(ChitchatId::for_local_test),
+        )
+        .await;
+        let scheduled = HashSet::new();
+        let digest = |seed| {
+            let mut randomness = MessageRandomness::seeded(SmallRng::seed_from_u64(seed));
+            chitchat
+                .compute_digest(&scheduled, digest_len(6), &mut randomness)
+                .digest
+        };
+        let first = digest(71);
+        assert_eq!(first.node_digests.len(), 6);
+        assert_eq!(first, digest(71));
+        assert_ne!(first, digest(72));
     }
 
     #[test]

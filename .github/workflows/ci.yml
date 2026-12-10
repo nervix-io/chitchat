@@ -43,6 +43,8 @@ jobs:
         with:
           command: test
           args: --release -- --test-threads 1
+      - name: Seeded gossip tests
+        run: cargo test -p chitchat --features seeded-gossip --lib seeded_
 
   thirdparty-license:
     name: Check Datadog third-party license file

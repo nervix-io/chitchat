@@ -14,6 +14,7 @@ use tokio::time;
 use tracing::{debug, warn};
 
 use crate::message::ChitchatMessage;
+use crate::randomness::MessageRandomness;
 use crate::transport::{Socket, Transport};
 use crate::{Chitchat, ChitchatConfig, ChitchatId};
 
@@ -132,6 +133,36 @@ pub async fn spawn_chitchat(
     initial_key_values: Vec<(String, String)>,
     transport: &dyn Transport,
 ) -> anyhow::Result<ChitchatHandle> {
+    start(config, initial_key_values, transport, GossipSeed::FromHost).await
+}
+
+/// Launches a server with repeatable gossip choices for a test or simulation.
+///
+/// With the same seed and event order, the server makes the same peer, digest, and delta
+/// selections. The caller supplies the network and controls the runtime's time and scheduling.
+/// Seeds apply to one server instance.
+#[cfg(feature = "seeded-gossip")]
+pub async fn spawn_chitchat_with_seed(
+    config: ChitchatConfig,
+    initial_key_values: Vec<(String, String)>,
+    transport: &dyn Transport,
+    seed: u64,
+) -> anyhow::Result<ChitchatHandle> {
+    start(
+        config,
+        initial_key_values,
+        transport,
+        GossipSeed::Supplied(seed),
+    )
+    .await
+}
+
+async fn start(
+    config: ChitchatConfig,
+    initial_key_values: Vec<(String, String)>,
+    transport: &dyn Transport,
+    seed: GossipSeed,
+) -> anyhow::Result<ChitchatHandle> {
     let (command_tx, command_rx) = mpsc::unbounded_channel();
 
     let seed_addrs: watch::Receiver<HashSet<SocketAddr>> =
@@ -146,7 +177,7 @@ pub async fn spawn_chitchat(
 
     let (termination_watcher_sender, termination_watcher) = watch::channel(None);
     let join_handle = tokio::spawn(async move {
-        let result = Server::new(command_rx, chitchat_arc_clone, socket)
+        let result = Server::new(command_rx, chitchat_arc_clone, socket, seed)
             .await
             .run()
             .await;
@@ -218,7 +249,91 @@ struct Server {
     command_rx: UnboundedReceiver<Command>,
     chitchat: Arc<Mutex<Chitchat>>,
     transport: Box<dyn Socket>,
-    rng: SmallRng,
+    randomness: ServerRandomness,
+}
+
+enum GossipSeed {
+    FromHost,
+    #[cfg(feature = "seeded-gossip")]
+    Supplied(u64),
+}
+
+struct ServerRandomness {
+    peers: SmallRng,
+    messages: MessageRandomness,
+    member_order: MemberOrder,
+}
+
+impl ServerRandomness {
+    fn new(seed: GossipSeed) -> Self {
+        match seed {
+            GossipSeed::FromHost => Self {
+                peers: SmallRng::from_rng(&mut rng()),
+                messages: MessageRandomness::default(),
+                member_order: MemberOrder::Unspecified,
+            },
+            #[cfg(feature = "seeded-gossip")]
+            GossipSeed::Supplied(seed) => {
+                let mut peers = SmallRng::seed_from_u64(seed);
+                let messages = MessageRandomness::seeded(SmallRng::from_rng(&mut peers));
+                Self {
+                    peers,
+                    messages,
+                    member_order: MemberOrder::Stable,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MemberOrder {
+    Unspecified,
+    #[cfg(feature = "seeded-gossip")]
+    Stable,
+}
+
+impl MemberOrder {
+    fn sample(self, rng: &mut (impl Rng + ?Sized), peers: &HashSet<SocketAddr>) -> Vec<SocketAddr> {
+        match self {
+            Self::Unspecified => peers.iter().copied().sample(rng, GOSSIP_COUNT),
+            #[cfg(feature = "seeded-gossip")]
+            Self::Stable => Self::ordered_peers(peers)
+                .into_iter()
+                .sample(rng, GOSSIP_COUNT),
+        }
+    }
+
+    fn choose(
+        self,
+        rng: &mut (impl Rng + ?Sized),
+        peers: &HashSet<SocketAddr>,
+    ) -> Option<SocketAddr> {
+        match self {
+            Self::Unspecified => peers.iter().choose(rng).copied(),
+            #[cfg(feature = "seeded-gossip")]
+            Self::Stable => Self::ordered_peers(peers).into_iter().choose(rng),
+        }
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    fn ordered_peers(peers: &HashSet<SocketAddr>) -> Vec<SocketAddr> {
+        let mut ordered: Vec<_> = peers.iter().copied().collect();
+        ordered.sort_unstable();
+        ordered
+    }
+
+    pub(crate) fn collected_nodes(self, nodes: Vec<ChitchatId>) -> Vec<ChitchatId> {
+        match self {
+            Self::Unspecified => nodes,
+            #[cfg(feature = "seeded-gossip")]
+            Self::Stable => {
+                let mut nodes = nodes;
+                nodes.sort_unstable();
+                nodes
+            }
+        }
+    }
 }
 
 impl Server {
@@ -226,13 +341,13 @@ impl Server {
         command_rx: UnboundedReceiver<Command>,
         chitchat: Arc<Mutex<Chitchat>>,
         transport: Box<dyn Socket>,
+        seed: GossipSeed,
     ) -> Self {
-        let rng = SmallRng::from_rng(&mut rng());
         Self {
             chitchat,
             command_rx,
             transport,
-            rng,
+            randomness: ServerRandomness::new(seed),
         }
     }
 
@@ -274,7 +389,11 @@ impl Server {
         message: ChitchatMessage,
     ) -> anyhow::Result<()> {
         // Handle gossip message from other servers.
-        let response = self.chitchat.lock().await.process_message(message);
+        let response = self
+            .chitchat
+            .lock()
+            .await
+            .reply_to_message(message, &mut self.randomness.messages);
         // Send reply if necessary.
         if let Some(message) = response {
             self.transport.send(from_addr, message).await?;
@@ -308,11 +427,12 @@ impl Server {
             .filter(|addr| *addr != chitchat_guard.self_chitchat_id().gossip_advertise_addr)
             .collect();
         let (selected_nodes, random_dead_node_opt, random_seed_node_opt) = select_nodes_for_gossip(
-            &mut self.rng,
+            &mut self.randomness.peers,
             peer_nodes,
             live_nodes,
             dead_nodes,
             seed_nodes,
+            self.randomness.member_order,
         );
 
         chitchat_guard.update_self_heartbeat();
@@ -338,12 +458,16 @@ impl Server {
         }
         // Update nodes liveness.
         let mut chitchat_guard = self.chitchat.lock().await;
-        chitchat_guard.update_nodes_liveness();
+        chitchat_guard.update_membership(self.randomness.member_order);
     }
 
     /// Gossips with another peer.
     async fn gossip(&mut self, addr: SocketAddr) -> anyhow::Result<()> {
-        let syn = self.chitchat.lock().await.create_syn_message();
+        let syn = self
+            .chitchat
+            .lock()
+            .await
+            .syn_message(&mut self.randomness.messages);
         self.transport.send(addr, syn).await?;
         Ok(())
     }
@@ -361,6 +485,7 @@ fn select_nodes_for_gossip<R>(
     live_nodes: HashSet<SocketAddr>,
     dead_nodes: HashSet<SocketAddr>,
     seed_nodes: HashSet<SocketAddr>,
+    member_order: MemberOrder,
 ) -> (Vec<SocketAddr>, Option<SocketAddr>, Option<SocketAddr>)
 where
     R: Rng + ?Sized,
@@ -370,14 +495,12 @@ where
 
     // Select `GOSSIP_COUNT` number of live nodes.
     // On startup, select from cluster nodes since we don't know any live node yet.
-    let nodes = if live_nodes_count == 0 {
-        peer_nodes
+    let candidates = if live_nodes_count == 0 {
+        &peer_nodes
     } else {
-        live_nodes
-    }
-    .iter()
-    .cloned()
-    .sample(rng, GOSSIP_COUNT);
+        &live_nodes
+    };
+    let nodes = member_order.sample(rng, candidates);
 
     let mut has_gossiped_with_a_seed_node = false;
     for chitchat_id in &nodes {
@@ -388,15 +511,26 @@ where
     }
 
     // Select a dead node for potential gossip.
-    let random_dead_node_opt: Option<SocketAddr> =
-        select_dead_node_to_gossip_with(rng, &dead_nodes, live_nodes_count, dead_nodes_count);
+    let random_dead_node_opt: Option<SocketAddr> = select_dead_node_to_gossip_with(
+        rng,
+        &dead_nodes,
+        live_nodes_count,
+        dead_nodes_count,
+        member_order,
+    );
 
     // Select a seed node for potential gossip.
     // It prevents network partition caused by the number of seeds.
     // See https://issues.apache.org/jira/browse/CASSANDRA-150
     let random_seed_node_opt: Option<SocketAddr> =
         if !has_gossiped_with_a_seed_node || live_nodes_count < seed_nodes.len() {
-            select_seed_node_to_gossip_with(rng, &seed_nodes, live_nodes_count, dead_nodes_count)
+            select_seed_node_to_gossip_with(
+                rng,
+                &seed_nodes,
+                live_nodes_count,
+                dead_nodes_count,
+                member_order,
+            )
         } else {
             None
         };
@@ -410,13 +544,14 @@ fn select_dead_node_to_gossip_with<R>(
     dead_nodes: &HashSet<SocketAddr>,
     live_nodes_count: usize,
     dead_nodes_count: usize,
+    member_order: MemberOrder,
 ) -> Option<SocketAddr>
 where
     R: Rng + ?Sized,
 {
     let selection_probability = dead_nodes_count as f64 / (live_nodes_count + 1) as f64;
     if selection_probability > rng.random::<f64>() {
-        return dead_nodes.iter().choose(rng).cloned();
+        return member_order.choose(rng, dead_nodes);
     }
     None
 }
@@ -427,6 +562,7 @@ fn select_seed_node_to_gossip_with<R>(
     seed_nodes: &HashSet<SocketAddr>,
     live_nodes_count: usize,
     dead_nodes_count: usize,
+    member_order: MemberOrder,
 ) -> Option<SocketAddr>
 where
     R: Rng + ?Sized,
@@ -434,7 +570,7 @@ where
     let selection_probability =
         seed_nodes.len() as f64 / (live_nodes_count + dead_nodes_count) as f64;
     if live_nodes_count == 0 || rng.random::<f64>() <= selection_probability {
-        return seed_nodes.iter().choose(rng).cloned();
+        return member_order.choose(rng, seed_nodes);
     }
     None
 }
@@ -510,6 +646,58 @@ mod tests {
     #[cfg(test)]
     fn empty_seeds() -> watch::Receiver<HashSet<SocketAddr>> {
         watch::channel(Default::default()).1
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    struct RecordingTransport(mpsc::Sender<SocketAddr>);
+
+    #[cfg(feature = "seeded-gossip")]
+    #[async_trait::async_trait]
+    impl Transport for RecordingTransport {
+        async fn open(&self, _listen_addr: SocketAddr) -> anyhow::Result<Box<dyn Socket>> {
+            Ok(Box::new(Self(self.0.clone())))
+        }
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    #[async_trait::async_trait]
+    impl Socket for RecordingTransport {
+        async fn send(&mut self, to: SocketAddr, _msg: ChitchatMessage) -> anyhow::Result<()> {
+            self.0.send(to).await?;
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> anyhow::Result<(SocketAddr, ChitchatMessage)> {
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    async fn record_seed_contacts(seed: u64) -> Vec<SocketAddr> {
+        let mut config = ChitchatConfig::for_test(11_000);
+        for port in 11_001..=11_008 {
+            config
+                .seed_nodes
+                .push(SocketAddr::from(([127, 0, 0, 1], port)).to_string());
+        }
+        let (send, mut receive) = mpsc::channel(1);
+        let server = spawn_chitchat_with_seed(config, Vec::new(), &RecordingTransport(send), seed)
+            .await
+            .unwrap();
+        let mut contacts = Vec::new();
+        for _ in 0..16 {
+            contacts.push(timeout(receive.recv()).await.unwrap());
+        }
+        server.shutdown().await.unwrap();
+        contacts
+    }
+
+    #[cfg(feature = "seeded-gossip")]
+    #[tokio::test(start_paused = true)]
+    async fn seeded_server_repeats_gossip_contacts() {
+        let first = record_seed_contacts(71).await;
+        assert_eq!(first, record_seed_contacts(71).await);
+        assert_ne!(first, record_seed_contacts(72).await);
     }
 
     #[tokio::test]
@@ -720,6 +908,7 @@ mod tests {
             ]),
             to_hash_set(vec![node3.gossip_advertise_addr]),
             to_hash_set(vec![node2.gossip_advertise_addr]),
+            MemberOrder::Unspecified,
         );
         assert_eq!(nodes.len(), 2);
         assert_eq!(dead_node, Some(node3.gossip_advertise_addr));
@@ -742,6 +931,7 @@ mod tests {
             nodes,
             to_hash_set(Vec::new()),
             to_hash_set(Vec::new()),
+            MemberOrder::Unspecified,
         );
         assert_eq!(nodes.len(), 3);
         assert_eq!(dead_node, None);
@@ -762,6 +952,7 @@ mod tests {
             to_hash_set(vec![nodes[0]]),
             nodes[1..].iter().cloned().collect(),
             seeds,
+            MemberOrder::Unspecified,
         );
         assert_eq!(gossip_nodes, &[nodes[0]]);
         assert!(gossip_dead_node.is_some());
